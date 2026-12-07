@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gerbera Bouquet</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; touch-action: none;
+    background: radial-gradient(ellipse at 50% 42%, rgba(70, 60, 120, 0.35) 0%, transparent 55%),
+      linear-gradient(to bottom, #050817 0%, #0b1230 55%, #1c1736 100%); }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="An animated ASCII bouquet of colourful gerbera daisies with greenery and baby's breath, tied with a ribbon, under a twinkling starry night sky lit by heart-shaped fireworks, that grows, blooms, sways, and leans toward the pointer"></canvas>
+<script>
+// The gift tag's message. Use \n to start a new line; long lines wrap on their own.
+const MESSAGE = 'To my person, Joy.\n-rainy';
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const TAG_LINES = MESSAGE.split('\n').flatMap(par => {
+  const out = []; let line = '';
+  for (const w of par.trim().split(/\s+/)) {
+    if (line && (line + ' ' + w).length > 18) { out.push(line); line = w; } else line = line ? line + ' ' + w : w;
+  }
+  return [...out, line];
+});
+cv.setAttribute('aria-label', cv.getAttribute('aria-label') + `. A gift tag reads: ${MESSAGE.replace(/\n/g, ' ')}`);
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const smooth = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const ease = t => 1 - Math.pow(1 - clamp(t), 3);
+// deterministic 0..1 hash of two integers
+const hash = (a, b) => {
+  let h = Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
+// colours are packed as 0xBBGGRR so they can be written straight into the pixel buffer
+const ch8 = v => Math.min(255, Math.max(0, v)) | 0;
+const rgb = (c, k = 1) => ch8(c[2] * k) << 16 | ch8(c[1] * k) << 8 | ch8(c[0] * k);
+// shading ramps, light to dense; pick() maps 0..1 onto one. No - or =: at this size they read as scanlines.
+const PETAL_RAMP = ':;+*#%@', RIBBON_RAMP = ':;+*#%@', LEAF_RAMP = '.:;+*#%';
+const pick = (ramp, v) => ramp[clamp(v * ramp.length | 0, 0, ramp.length - 1)];
+// the same for hot loops that write character codes straight into the grid
+const codes = s => [...s].map(c => c.charCodeAt(0));
+const PETAL_CODES = codes(PETAL_RAMP), EYE_CODES = codes('.:o0@'), RING_CODES = codes(':;*o');
+const pickCode = (cs, v) => cs[clamp(v * cs.length | 0, 0, cs.length - 1)];
+const pack = (r, g, b, k) => ch8(b * k) << 16 | ch8(g * k) << 8 | ch8(r * k);
+const qbez = (ax, ay, px, py, ex, ey, t) => { const u = 1 - t; return [u * u * ax + 2 * u * t * px + t * t * ex, u * u * ay + 2 * u * t * py + t * t * ey]; };
+
+const BUD = [120, 175, 95], STEM = [95, 165, 95], LEAF = [60, 140, 82], FERN = [90, 165, 95], TWIG = [130, 150, 115], RIBBON = [205, 92, 132];
+// k = eye, g = stamen ring, o = outer petals, i = inner frill, t = petal tips
+const EYE = { k: [95, 52, 30], g: [240, 195, 70] };
+const P = {
+  pink:    { o: [255, 110, 170], i: [240, 75, 145], t: [255, 205, 228], ...EYE },
+  hot:     { o: [235, 45, 135],  i: [200, 25, 110], t: [255, 145, 195], ...EYE },
+  yellow:  { o: [255, 215, 55],  i: [255, 180, 30], t: [255, 242, 165], ...EYE },
+  orange:  { o: [255, 112, 28],  i: [235, 80, 15],  t: [255, 185, 95],  ...EYE },
+  red:     { o: [228, 32, 48],   i: [190, 15, 35],  t: [255, 105, 105], ...EYE },
+  peach:   { o: [255, 172, 140], i: [245, 130, 110], t: [255, 222, 204], ...EYE },
+  cream:   { o: [250, 238, 215], i: [245, 135, 115], t: [255, 255, 246], k: [110, 45, 30], g: [245, 165, 90] },
+};
+// Dome of heads, back to front. x,y: position in units of S from the dome centre; s: size; n: [outer, inner] petal counts
+const FLOWERS = [
+  { x: -0.20, y: -0.22, s: 0.88, p: P.yellow, n: [21, 26] },
+  { x:  0.01, y: -0.26, s: 0.92, p: P.hot,    n: [22, 28] },
+  { x:  0.21, y: -0.21, s: 0.86, p: P.orange, n: [20, 26] },
+  { x: -0.33, y: -0.06, s: 0.84, p: P.cream,  n: [22, 26] },
+  { x: -0.11, y: -0.10, s: 0.95, p: P.pink,   n: [21, 28] },
+  { x:  0.12, y: -0.09, s: 0.90, p: P.cream,  n: [23, 26] },
+  { x:  0.33, y: -0.05, s: 0.84, p: P.hot,    n: [21, 26] },
+  { x: -0.22, y:  0.05, s: 0.92, p: P.red,    n: [20, 26] },
+  { x:  0.00, y:  0.03, s: 0.98, p: P.yellow, n: [22, 28] },
+  { x:  0.22, y:  0.06, s: 0.92, p: P.pink,   n: [21, 26] },
+  { x: -0.30, y:  0.18, s: 0.86, p: P.peach,  n: [20, 26] },
+  { x: -0.10, y:  0.17, s: 0.90, p: P.hot,    n: [22, 26] },
+  { x:  0.11, y:  0.18, s: 0.95, p: P.orange, n: [21, 28] },
+  { x:  0.31, y:  0.17, s: 0.84, p: P.red,    n: [20, 26] },
+];
+// each petal's own length and brightness, fixed per flower: [outer ray, inner frill]
+FLOWERS.forEach((f, i) => {
+  f.petals = f.n.map((n, l) => ({
+    len: Float32Array.from({ length: n }, (_, k) => 0.87 + 0.17 * hash(k, i * 31 + 2 - l)),
+    lit: Float32Array.from({ length: n }, (_, k) => 0.88 + 0.24 * hash(k, i * 31 + 9 - l)),
+  }));
+});
+// greenery radiating from inside the dome; a = direction, len in units of S
+const FOLIAGE = Array.from({ length: 18 }, (_, j) => ({
+  a: (j / 18) * 2 * Math.PI + (hash(j, 1) - 0.5) * 0.25,
+  len: 0.17 + 0.09 * hash(j, 2), bend: hash(j, 3) < 0.5 ? -1 : 1,
+  fern: j % 3 === 1, shade: 0.8 + 0.35 * hash(j, 4),
+}));
+// baby's breath sprigs around the rim (a few of them yellow filler)
+const BREATH = Array.from({ length: 16 }, (_, j) => ({
+  a: ((j + 0.5) / 16) * 2 * Math.PI + (hash(j, 11) - 0.5) * 0.3,
+  len: 0.1 + 0.14 * hash(j, 12), col: j % 5 === 2 ? [240, 222, 90] : [248, 244, 236],
+}));
+// Baby's breath tucked in among the heads: greedily take the points of the dome furthest from every
+// head's core (and from each other). room: how far that is, in units of S; near: the closest heads.
+const TUCKS = (() => {
+  const cand = [];
+  for (let y = -0.4; y <= 0.3; y += 0.01) for (let x = -0.45; x <= 0.45; x += 0.01) {
+    if ((x / 0.38) ** 2 + ((y + 0.04) / 0.29) ** 2 > 1) continue;     // inside the dome, not on its rim
+    const d = FLOWERS.map((f, i) => [Math.hypot(x - f.x, y - f.y) - 0.1 * f.s, i]).sort((a, b) => a[0] - b[0]);
+    if (d[0][0] > -0.01) cand.push({ x, y, room: d[0][0], near: [d[0][1], d[1][1], d[2][1]] });
+  }
+  const out = [];
+  for (const c of cand.sort((a, b) => b.room - a.room))
+    if (out.length < 18 && out.every(o => Math.hypot(o.x - c.x, o.y - c.y) > 0.075)) out.push(c);
+  return out;
+})();
+
+// The scene is a grid of characters. Each glyph is rasterised once into an alpha mask and stamped into
+// a pixel buffer, which is far faster than one fillText call per character at this density.
+// chars holds character codes (0 = empty).
+let W, H, dpr, cwD, chD, cw, ch, cols, rows, chars, colors, S, img, buf, masks, gctx;
+function resize() {
+  dpr = devicePixelRatio || 1; W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  chD = Math.max(6, Math.round(cv.height / 175)); cwD = Math.max(3, Math.round(chD * 0.55));   // cell size in device pixels
+  cw = cwD / dpr; ch = chD / dpr;
+  cols = Math.floor(cv.width / cwD); rows = Math.floor(cv.height / chD);
+  chars = new Uint8Array(cols * rows); colors = new Uint32Array(cols * rows);
+  img = ctx.createImageData(cv.width, cv.height); buf = new Uint32Array(img.data.buffer);
+  const gc = document.createElement('canvas'); gc.width = cwD; gc.height = chD;
+  gctx = gc.getContext('2d', { willReadFrequently: true });
+  gctx.font = `bold ${chD * 0.95}px Consolas, "Courier New", monospace`;
+  gctx.textAlign = 'center'; gctx.textBaseline = 'middle'; gctx.fillStyle = '#fff';
+  masks = [];
+  S = Math.min(H * 0.95, W * 0.9);
+}
+// alpha mask of one glyph (by character code) at cell size, as [pixel offsets into buf, alphas]
+function mask(code) {
+  if (masks[code]) return masks[code];
+  gctx.clearRect(0, 0, cwD, chD); gctx.fillText(String.fromCharCode(code), cwD / 2, chD / 2);
+  const d = gctx.getImageData(0, 0, cwD, chD).data, off = [], al = [];
+  for (let y = 0; y < chD; y++) for (let x = 0; x < cwD; x++) {
+    const a = d[(y * cwD + x) * 4 + 3];
+    if (a > 8) { off.push(y * cv.width + x); al.push(a); }
+  }
+  return masks[code] = [off, al];
+}
+addEventListener('resize', resize);
+resize();
+
+function put(x, y, s, col) {
+  const c = Math.floor(x / cw), r = Math.floor(y / ch);
+  if (c < 0 || r < 0 || c >= cols || r >= rows) return;
+  chars[r * cols + c] = s.charCodeAt(0); colors[r * cols + c] = col;
+}
+// character for a line heading in direction (dx, dy)
+function lineChar(dx, dy) {
+  const s = dx / (-dy || -1e-6), a = Math.abs(s);
+  return a < 0.4 ? '|' : a > 2.4 ? '-' : s > 0 ? '/' : '\\';
+}
+// quadratic Bezier stroke from (ax,ay) via (px,py) to (ex,ey); col(t) gives the colour
+function curve(ax, ay, px, py, ex, ey, col) {
+  const n = Math.ceil((Math.hypot(px - ax, py - ay) + Math.hypot(ex - px, ey - py)) / (Math.min(cw, ch) * 0.5)) + 2;
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, u = 1 - t;
+    put(u * u * ax + 2 * u * t * px + t * t * ex, u * u * ay + 2 * u * t * py + t * t * ey,
+      lineChar(u * (px - ax) + t * (ex - px), u * (py - ay) + t * (ey - py)), col(t));
+  }
+}
+
+// Pointer (mouse and touch). null = no pointer, bouquet just sways.
+let ptr = null;
+const setPtr = e => { ptr = { x: e.clientX, y: e.clientY }; };
+addEventListener('pointermove', setPtr);
+addEventListener('pointerdown', setPtr);
+addEventListener('pointerup', e => { if (e.pointerType === 'touch') ptr = null; });
+addEventListener('pointercancel', () => { ptr = null; });
+document.documentElement.addEventListener('pointerleave', () => { ptr = null; });
+
+const lean = { x: 0, y: 0 };
+let t0 = null, last = 0;
+
+// Strap-shaped petals around a centre: returns shade 0..1 (0 = not on a petal).
+// Sets pf = fraction along the petal, pb = that petal's own brightness.
+let pf = 0, pb = 1;
+function strap(rr, th, L, n, ph, hw, r0, P) {
+  const x = (th + ph) * n / (2 * Math.PI), k = Math.round(x), d = (x - k) * 2 * Math.PI / n;   // angle off the petal's axis
+  const kk = ((k % n) + n) % n, Lk = L * P.len[kk];
+  const along = rr * (1 - d * d / 2);                      // d is small: cheap cos / sin
+  if (along > Lk || along < r0 * 0.9) return 0;
+  const across = Math.abs(rr * d * (1 - d * d / 6)), t = along / Lk;
+  let w = hw * Math.min(1, 0.45 + t);
+  if (t > 0.78) { const z = (t - 0.78) / 0.22; w *= Math.sqrt(Math.max(0, 1 - z * z)); }   // rounded tip
+  if (across > w) return 0;
+  pf = t; pb = P.lit[kk];
+  const z = across / w, edge = Math.min(w - across, (Lk - along) * 0.6) / cw;   // distance to the outline, in cells
+  // lighter along the petal's midline, darker at its edges, so neighbouring petals separate
+  return (0.45 + 0.55 * (1 - z * z)) * clamp(0.35 + edge * 0.5) * (1 - 0.15 * t);
+}
+
+function head(h, time, amp) {
+  const { f, i, b, hx, hy, fm, fa, appear } = h;
+  const R = S * 0.125 * f.s * appear, p = f.p, cf = Math.cos(fa), sf = Math.sin(fa), sq = 1 - 0.5 * fm;
+  const outerL = R * (0.18 + 0.82 * ease((b - 0.15) / 0.85));
+  const innerL = R * (0.2 + 0.36 * ease(b / 0.85));
+  const sb = smooth(b * 1.5), rk = R * 0.17 * sb, rg = R * 0.29 * sb;
+  const open = smooth(b * 2.2);
+  const ph = (1 - b) * 0.9 + time * 0.02 * amp + i;       // petals unfurl with a slight twist
+  const [no, ni] = f.n, hwo = 1.9 * outerL / no, hwi = 1.75 * innerL / ni;   // petal half-widths
+  const Rm = R * 1.12, ex = Rm * Math.hypot(sq * cf, sf), ey = Rm * Math.hypot(sq * sf, cf);   // tilted footprint
+  const r0 = Math.max(0, Math.floor((hy - ey) / ch)), r1 = Math.min(rows - 1, Math.ceil((hy + ey) / ch));
+  const c0 = Math.max(0, Math.floor((hx - ex) / cw)), c1 = Math.min(cols - 1, Math.ceil((hx + ex) / cw));
+  const hide = Math.max(innerL, outerL * 0.8), Rm2 = Rm * Rm;
+  const lc = Math.cos(fa + 2.3), ls = Math.sin(fa + 2.3);   // light from the upper left
+  // This loop runs for every cell of every head each frame: plain arithmetic, no temporary arrays.
+  for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+    const dx = (c + 0.5) * cw - hx, dy = (r + 0.5) * ch - hy;
+    const u = (dx * cf + dy * sf) / sq, v = -dx * sf + dy * cf;   // undo the tilt: head faces direction fa
+    const rr2 = u * u + v * v;
+    if (rr2 > Rm2) continue;
+    const rr = Math.sqrt(rr2) || 1e-6, idx = r * cols + c;
+    const th = Math.atan2(v, u) + fa, light = 1 + 0.12 * (u * lc - v * ls) / rr;
+    if (rr < hide) chars[idx] = 0;                         // hide whatever is behind the head
+
+    if (rr < rk) {                                         // dark eye with a spiral seed pattern
+      const q = rr / R, s = 0.5 + 0.25 * Math.sin(th * 13 + q * 60) + 0.25 * Math.sin(th * 21 - q * 60);
+      chars[idx] = pickCode(EYE_CODES, s); colors[idx] = pack(p.k[0], p.k[1], p.k[2], (0.55 + 0.6 * s) * light);
+      continue;
+    }
+    if (rr < rg) {                                         // fuzzy ring of stamens around the eye
+      const s = 0.5 + 0.5 * Math.sin(th * 47 + i * 3), m = smooth((rr - rk) / (rg - rk) * 1.4) * sb;
+      chars[idx] = pickCode(RING_CODES, s);
+      colors[idx] = pack(p.k[0] + (p.g[0] - p.k[0]) * m, p.k[1] + (p.g[1] - p.k[1]) * m, p.k[2] + (p.g[2] - p.k[2]) * m, (0.75 + 0.35 * s) * light);
+      continue;
+    }
+    // inner frill sits on top, then the long ray petals
+    let s = strap(rr, th, innerL, ni, ph * 1.3 + Math.PI / ni, hwi, rg, f.petals[1]), cr, cg, cb;
+    if (s) {
+      const m = pf * 0.35;
+      cr = p.i[0] + (p.o[0] - p.i[0]) * m; cg = p.i[1] + (p.o[1] - p.i[1]) * m; cb = p.i[2] + (p.o[2] - p.i[2]) * m; s *= 0.9;
+    } else {
+      s = strap(rr, th, outerL * (1 + 0.08 * fm * u / rr), no, ph, hwo, rg, f.petals[0]);
+      if (!s) continue;
+      const m = pf * pf * Math.sqrt(pf) * 0.65;              // tips fade toward the tip colour
+      cr = p.o[0] + (p.t[0] - p.o[0]) * m; cg = p.o[1] + (p.t[1] - p.o[1]) * m; cb = p.o[2] + (p.t[2] - p.o[2]) * m;
+    }
+    if (open < 1) { cr = BUD[0] + (cr - BUD[0]) * open; cg = BUD[1] + (cg - BUD[1]) * open; cb = BUD[2] + (cb - BUD[2]) * open; }
+    chars[idx] = pickCode(PETAL_CODES, s); colors[idx] = pack(cr, cg, cb, (0.55 + 0.55 * s) * pb * light);
+  }
+}
+
+function leaf(ax, ay, ang, len, bend, shade) {
+  if (len < 2) return;
+  const ex = ax + Math.cos(ang) * len, ey = ay + Math.sin(ang) * len;
+  const px = (ax + ex) / 2 - Math.sin(ang) * len * 0.25 * bend, py = (ay + ey) / 2 + Math.cos(ang) * len * 0.25 * bend;
+  const step = Math.min(cw, ch) * 0.5, n = Math.ceil(len / step);
+  for (let i = 0; i <= n; i++) {
+    const s = i / n, u = 1 - s, [x, y] = qbez(ax, ay, px, py, ex, ey, s);
+    let tx = u * (px - ax) + s * (ex - px), ty = u * (py - ay) + s * (ey - py);
+    const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const w = Math.pow(Math.sin(Math.PI * s), 0.7) * len * 0.11;
+    for (let q = -w; q <= w; q += step) {
+      const qq = q / (w || 1), v = (0.55 + 0.45 * (1 - qq * qq)) * (q < 0 ? 1 : 0.72);   // folded along the midrib
+      put(x - ty * q, y + tx * q, pick(LEAF_RAMP, v), rgb(LEAF, shade * (0.5 + 0.6 * v)));
+    }
+    put(x, y, lineChar(tx, ty), rgb(LEAF, shade * 1.35));    // midrib
+  }
+}
+
+function fern(ax, ay, ang, len, bend, shade) {
+  if (len < 2) return;
+  const ex = ax + Math.cos(ang) * len, ey = ay + Math.sin(ang) * len;
+  const px = (ax + ex) / 2 - Math.sin(ang) * len * 0.15 * bend, py = (ay + ey) / 2 + Math.cos(ang) * len * 0.15 * bend;
+  curve(ax, ay, px, py, ex, ey, t => rgb(FERN, shade * (0.8 + 0.2 * t)));
+  const n = Math.floor(len / (ch * 0.8)), step = Math.min(cw, ch) * 0.5;
+  for (let i = 2; i < n; i++) {
+    const s = i / n, u = 1 - s, [x, y] = qbez(ax, ay, px, py, ex, ey, s);
+    let tx = u * (px - ax) + s * (ex - px), ty = u * (py - ay) + s * (ey - py);
+    const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const ll = len * 0.15 * (1 - s * 0.75);                // leaflets shrink toward the tip
+    for (const sd of [-1, 1]) {
+      const lx = tx * 0.54 - ty * 0.84 * sd, ly = tx * 0.84 * sd + ty * 0.54;   // angled ~57deg forward
+      const g = lineChar(lx, ly);
+      for (let q = step; q <= ll; q += step) put(x + lx * q, y + ly * q, g, rgb(FERN, shade * (1 - 0.3 * q / ll)));
+    }
+  }
+}
+
+function breath(ax, ay, ang, len, col, seed) {
+  if (len < 2) return;
+  for (let j = 0; j < 4; j++) {                            // a few twigs, each ending in a puff of tiny flowers
+    const a2 = ang + (hash(j, seed) - 0.5) * 1.0, l2 = len * (0.55 + 0.45 * hash(j, seed + 3));
+    const ex = ax + Math.cos(a2) * l2, ey = ay + Math.sin(a2) * l2;
+    curve(ax, ay, (ax + ex) / 2 - Math.sin(a2) * l2 * 0.1, (ay + ey) / 2 + Math.cos(a2) * l2 * 0.1, ex, ey, () => rgb(TWIG));
+    puff(ex, ey, len * 0.12, len * 0.1, 1, seed + j * 17, col);
+  }
+}
+
+// A round cloud of tiny florets centred on (x, y), radii rx, ry in px: most cells inside hold a
+// floret, thinning toward the edge, lit from the upper left. The pattern is keyed to the cloud's own
+// centre cell so it moves with the cloud instead of shimmering. Florets pop open as grow goes 0 -> 1.
+const FLORET_CODES = codes('oo*o°.');
+function puff(x, y, rx, ry, grow, seed, col) {
+  const cc = Math.round(x / cw), rc = Math.round(y / ch), nx = Math.ceil(rx / cw), ny = Math.ceil(ry / ch);
+  for (let dr = -ny; dr <= ny; dr++) for (let dc = -nx; dc <= nx; dc++) {
+    const c = cc + dc, r = rc + dr;
+    if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+    const u = dc * cw / rx, v = dr * ch / ry, d2 = u * u + v * v, h = hash(dc * 37 + dr, seed);
+    if (d2 > 1 || h > 0.85 - 0.45 * d2 || grow <= hash(dc * 37 + dr, seed + 1)) continue;
+    const idx = r * cols + c;
+    chars[idx] = FLORET_CODES[(h * 97 | 0) % FLORET_CODES.length];
+    colors[idx] = rgb(col, 0.95 - 0.3 * (u + v) * 0.5 - 0.2 * d2 + 0.2 * hash(dc * 37 + dr, seed + 2));
+  }
+}
+
+// A spray of baby's breath tucked between the heads: thin twigs from a hidden base, each ending in a
+// little cloud of florets (now and then a blush-pink one).
+const BREATH_WHITE = [250, 248, 240], BREATH_BLUSH = [255, 228, 236];
+function tuck(x, y, r, grow, seed) {
+  const bx = x + (hash(0, seed) - 0.5) * r * 0.4, by = y + r * 0.7;
+  for (let j = 0; j < 3; j++) {
+    const a = -Math.PI / 2 + (j - 1) * 1.1 + (hash(j, seed) - 0.5) * 0.6, d = r * (0.45 + 0.35 * hash(j, seed + 1));
+    const px = x + Math.cos(a) * d, py = y + 0.3 * r + Math.sin(a) * d * 0.8;
+    curve(bx, by, (bx + px) / 2, (by + py) / 2 + r * 0.1, px, py, () => rgb(TWIG, 0.75));
+    const pr = r * (0.32 + 0.12 * hash(j, seed + 2));
+    puff(px, py, pr, pr * 0.8, grow, seed * 7 + j, hash(j, seed + 3) < 0.15 ? BREATH_BLUSH : BREATH_WHITE);
+  }
+}
+
+// A stem: a strip a few cells wide along a quadratic Bezier, drawn with fibre lines that follow it
+// and lit from the left so it reads as round. Only the part from t = from to t = to is drawn.
+function stem(ax, ay, px, py, ex, ey, w, k, from = 0, to = 1) {
+  const step = Math.min(cw, ch) * 0.5;
+  if (to <= from) return;
+  const n = Math.ceil((Math.hypot(px - ax, py - ay) + Math.hypot(ex - px, ey - py)) * (to - from) / step) + 2;
+  for (let i = 0; i <= n; i++) {
+    const t = from + (to - from) * i / n, u = 1 - t, [x, y] = qbez(ax, ay, px, py, ex, ey, t);
+    let tx = u * (px - ax) + t * (ex - px), ty = u * (py - ay) + t * (ey - py);
+    const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const g = lineChar(tx, ty), left = ty > 0 ? 1 : -1;     // which sign of q is the stem's left side on screen
+    for (let q = -w; q <= w; q += step) {
+      const z = q / w, v = 0.7 + 0.3 * z * left - 0.2 * z * z;   // brighter on the left
+      put(x - ty * q, y + tx * q, g, rgb(STEM, k * (0.5 + 0.65 * v)));
+    }
+  }
+}
+
+// Satin ribbon along path fn(s), s = 0..1, half-width w; the sheen ripples along it. cut = V-notched end.
+function ribbon(fn, len, w, ph, cut) {
+  const step = Math.min(cw, ch) * 0.5, n = Math.ceil(len / step) + 2;
+  for (let i = 0; i <= n; i++) {
+    const s = i / n, [x, y] = fn(s), [x1, y1] = fn(Math.max(0, s - 0.01)), [x2, y2] = fn(Math.min(1, s + 0.01));
+    let tx = x2 - x1, ty = y2 - y1; const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const sheen = 0.5 + 0.5 * Math.sin(s * 9 + ph);
+    for (let q = -w; q <= w; q += step) {
+      const qq = Math.abs(q / w);
+      if (cut && s > 1 - 0.08 * (1 - qq)) continue;
+      const v = (0.35 + 0.65 * sheen) * (qq > 0.75 ? 0.6 : 1);
+      put(x - ty * q, y + tx * q, pick(RIBBON_RAMP, v), rgb(RIBBON, 0.5 + 0.7 * v));
+    }
+  }
+}
+
+// p = 0..1: tied in three steps: the band wraps out around the stems, the loops open, the tails fall.
+function bow(gx, gy, time, amp, p) {
+  const band = smooth(p * 3), loops = smooth(p * 3 - 1), tails = smooth(p * 3 - 2);
+  const flut = Math.sin(time * 1.1) * S * 0.004 * amp, w = S * 0.011;
+  if (tails > 0) for (const d of [-1, 1])
+    ribbon(s => qbez(gx, gy, gx + d * S * 0.025, gy + S * 0.08, gx + d * (S * 0.065 + flut), gy + S * 0.21, s * tails),
+      S * 0.22 * tails, w, d * 2 + time * 0.5, true);
+  ribbon(s => [gx + (s * 2 - 1) * S * 0.05 * band, gy], S * 0.1 * band, w * 1.1, 1, false);   // band around the neck
+  if (loops <= 0) return;
+  for (const d of [-1, 1]) {                               // loops, rising toward their outer ends
+    const rx = S * 0.048 * loops, ry = S * 0.024 * loops, lx = gx + d * (S * 0.002 + rx), ly = gy - S * 0.016 * loops;
+    ribbon(s => {
+      const a = Math.PI + s * 2 * Math.PI;
+      return [lx + d * Math.cos(a) * rx, ly + Math.sin(a) * ry - (Math.cos(a) + 1) * ry * 0.3];
+    }, 2 * Math.PI * rx, w * 0.85, d + time * 0.4, false);
+  }
+  const kr = S * 0.013 * loops;                             // knot
+  for (let y = -kr; y <= kr; y += ch * 0.5) for (let x = -kr; x <= kr; x += cw * 0.5) {
+    const q = (x * x + y * y) / (kr * kr);
+    if (q <= 1) put(gx + x, gy + y, pick(RIBBON_RAMP, 1 - q * 0.6), rgb(RIBBON, 1.15 - 0.45 * q));
+  }
+}
+
+// Gift tag in its own larger character grid so the message is readable, pivoting on its hole at (px, py).
+function drawTag(px, py, angle, alpha) {
+  const fs = Math.max(11, ch * 2.2), lh = fs * 1.15;
+  const inner = Math.max(...TAG_LINES.map(l => l.length)) + 4;
+  const centre = (s, n) => { const l = (n - s.length) >> 1; return ' '.repeat(l) + s + ' '.repeat(n - s.length - l); };
+  const art = ['  ' + '_'.repeat(inner - 2) + '  ', ' /' + centre('o', inner - 2) + '\\ ', '|' + ' '.repeat(inner) + '|',
+    ...TAG_LINES.map(l => '|' + centre(l, inner) + '|'), '|' + '_'.repeat(inner) + '|'];
+  ctx.save();
+  ctx.font = `bold ${fs}px Consolas, "Courier New", monospace`;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  const tcw = ctx.measureText('M').width, hole = art[1].indexOf('o');
+  const x0 = -(hole + 0.5) * tcw, x1 = x0 + (inner + 2) * tcw, top = -lh * 0.65, bot = (art.length - 2) * lh + lh * 0.45;
+  ctx.translate(px, py); ctx.rotate(angle); ctx.globalAlpha = alpha;
+  // card behind the text, with clipped top corners, so the message reads cleanly over the stems
+  ctx.beginPath();
+  ctx.moveTo(x0 + tcw * 2, top); ctx.lineTo(x1 - tcw * 2, top); ctx.lineTo(x1 - tcw * 0.5, top + lh * 1.1);
+  ctx.lineTo(x1 - tcw * 0.5, bot); ctx.lineTo(x0 + tcw * 0.5, bot); ctx.lineTo(x0 + tcw * 0.5, top + lh * 1.1);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(34, 22, 40, 0.94)'; ctx.fill();
+  art.forEach((row, r) => {
+    const y = (r - 1) * lh, isText = r > 2 && r < art.length - 1;
+    ctx.fillStyle = 'rgb(240, 214, 170)';
+    ctx.fillText(isText ? row[0] + ' '.repeat(inner) + row[inner + 1] : row, x0, y);
+    if (isText) { ctx.fillStyle = 'rgb(255, 196, 214)'; ctx.fillText(' ' + row.slice(1, -1), x0, y); }
+  });
+  ctx.restore();
+}
+
+const STAR_TINTS = [[255, 250, 235], [200, 215, 255], [255, 232, 185]];
+
+// Heart-shaped fireworks once the bouquet is finished: a rocket climbs from the bottom, bursts into
+// sparks that spread out into a heart, then droop, crackle and fade. Stateless: burst k is placed and
+// timed from hashes, so this draws whatever is in flight t seconds after the show began.
+const FW_TINTS = [[255, 95, 150], [255, 70, 90], [255, 205, 100], [255, 160, 210], [205, 150, 255]];
+const FW_EVERY = 1.7, FW_CLIMB = 1, FW_LIFE = 2.6, FW_SPARKS = 72;
+// Where burst k goes, and its heart's radius: the first of a few random spots in the sky with room for
+// it beside the bouquet (taken as a circle) and inside the screen, else the roomiest, shrinking the heart.
+function burstSpot(k) {
+  const want = S * (0.1 + 0.045 * hash(k, 34)), bx = W / 2, by = H * 0.41, br = S * 0.47;
+  let best = [W / 2, 0, -1e9];
+  for (let c = 0; c < 24; c++) {
+    const x = hash(k, 40 + c) * W, y = hash(k, 70 + c) * (by + S * 0.2);
+    const room = Math.min(Math.hypot(x - bx, y - by) - br, x, W - x, y);
+    if (room >= want) return [x, y, want];
+    if (room > best[2]) best = [x, y, room];
+  }
+  return [best[0], best[1], clamp(best[2], S * 0.06, want)];
+}
+function fireworks(t) {
+  for (let k = Math.max(0, Math.floor(t / FW_EVERY) - 3); k <= t / FW_EVERY; k++) {
+    const tk = t - k * FW_EVERY - hash(k, 30) * 0.6;       // seconds since this rocket launched
+    if (tk <= 0 || tk > FW_CLIMB + FW_LIFE) continue;
+    const [x, y, radius] = burstSpot(k);
+    if (tk < FW_CLIMB) {                                    // the rocket, slowing as it nears the top
+      const x0 = x + (hash(k, 33) - 0.5) * S * 0.12;
+      const at = s => { const p = ease(s / FW_CLIMB); return [x0 + (x - x0) * p, H + (y - H) * p]; };
+      const [hx, hy] = at(tk), [bx, by] = at(Math.max(0, tk - 0.12)), n = Math.ceil(Math.hypot(hx - bx, hy - by) / ch) + 1;
+      for (let i = 0; i <= n; i++) {
+        const u = i / n;
+        put(bx + (hx - bx) * u, by + (hy - by) * u, u > 0.9 ? '*' : u > 0.5 ? ':' : '.', rgb([255, 225, 180], 0.3 + 0.7 * u));
+      }
+      continue;
+    }
+    const s = tk - FW_CLIMB, size = radius / 16;            // the heart curve spans about ±16 units
+    const fade = 1 - smooth((s - 0.6) / (FW_LIFE - 0.6)), col = mix([255, 245, 230], FW_TINTS[k % FW_TINTS.length], clamp(s / 0.35));
+    if (s < 0.15) put(x, y, '@', rgb([255, 250, 240]));    // the flash of the burst
+    for (let j = 0; j < FW_SPARKS; j++) {
+      const a = j / FW_SPARKS * Math.PI * 2, r = 0.94 + 0.12 * hash(k * 97 + j, 35);
+      const px = 16 * Math.sin(a) ** 3 * r;
+      const py = -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a)) * r - 2.5;
+      const crackle = s > 1.2 && hash(k * 97 + j, Math.floor(s * 12)) < 0.35 ? 0 : 1;
+      for (let m = 2; m >= 0; m--) {                        // a short streak behind each spark
+        const u = Math.max(0, s - m * 0.06), e = 1 - Math.exp(-5 * u);
+        const b = fade * crackle * (m ? 0.45 / m : 1);
+        if (b < 0.06) continue;
+        put(x + px * size * e, y + py * size * e + S * 0.025 * u * u, b > 0.7 ? '*' : b > 0.4 ? '+' : '.', rgb(col, 0.3 + 0.7 * b));
+      }
+    }
+  }
+}
+
+// How far a stem has grown (px) tau seconds after it sprouts: it eases up to a steady speed over the
+// first second and then keeps it, so the growing tip never pauses. timeToGrow is the inverse.
+const GROW_SPEED = 0.2;                                    // in S per second
+const grownBy = tau => tau <= 0 ? 0 : S * GROW_SPEED * (tau < 1 ? tau * tau / 2 : tau - 0.5);
+const timeToGrow = d => { const n = d / (S * GROW_SPEED); return n <= 0.5 ? Math.sqrt(2 * n) : n + 0.5; };
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (t0 === null) { t0 = now; last = now; }
+  const time = (now - t0) / 1000, dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const amp = reduce ? 0.3 : 1;                            // sway amount
+  const cx = W / 2, domeY = H * 0.41;
+
+  // smoothed lean toward the pointer
+  let tx = 0, ty = 0;
+  if (ptr) { tx = clamp((ptr.x - cx) / (W / 2), -1, 1); ty = clamp((ptr.y - domeY) / (H / 2), -1, 1); }
+  const k = 1 - Math.exp(-dt * 3);
+  lean.x += (tx - lean.x) * k; lean.y += (ty - lean.y) * k;
+
+  const sway = (Math.sin(time * 0.7) * 0.7 + Math.sin(time * 0.43 + 1.3) * 0.3) * S * 0.012 * amp;
+  const ox = cx + sway + lean.x * S * 0.04, oy = domeY + lean.y * S * 0.012;   // dome centre
+  const gx = cx + sway * 0.25 + lean.x * S * 0.008, gy = domeY + S * 0.38;      // where the ribbon ties the stems
+  // Growth, in seconds. Every stem sprouts at its cut end and grows at one steady speed through the tie
+  // and on up into the bouquet; its bud swells as the tip arrives and then opens, so the front flowers
+  // (shorter stems) open first. Greenery sprouts as the growing tips pass its height. Once the last
+  // flower has arrived the ribbon is tied and the tag hung. With reduced motion it all starts finished.
+  const T = reduce ? 1e3 : time;
+  let lastArrive = 0;
+
+  const heads = FLOWERS.map((f, i) => {
+    const sprout = 0.3 + hash(i, 4) * 0.25, grown = grownBy(T - sprout);
+    const bottomY = H - ch * (0.5 + hash(i, 4) * 3);          // cut at uneven lengths
+    const lowLen = Math.hypot(f.x * S * 0.1, bottomY - gy);                        // cut end -> tie
+    const upLen = Math.hypot(f.x * S * 0.85, gy - domeY - f.y * S * 0.85) * 1.05;  // tie -> head
+    const arrive = sprout + timeToGrow(lowLen + upLen);
+    lastArrive = Math.max(lastArrive, arrive);
+    const low = clamp(grown / lowLen), up = clamp((grown - lowLen) / upLen);
+    const appear = smooth((grown - lowLen - upLen + S * 0.01) / (S * 0.06));      // the bud swells at the tip
+    const b = ease((T - arrive) / 3.5);
+    const spread = 0.85 + 0.15 * b;                          // the bouquet loosens as it opens
+    const hx = ox + f.x * S * spread + Math.sin(time * 0.9 + i * 1.7) * S * 0.004 * amp;
+    const hy = oy + f.y * S * spread + Math.cos(time * 0.8 + i * 2.3) * S * 0.003 * amp;
+    // heads face outward from the dome, plus a little randomness and the pointer lean
+    const vx = f.x * 1.25 + (hash(i, 5) - 0.5) * 0.25 + lean.x * 0.5;
+    const vy = (f.y + 0.03) * 1.25 + (hash(i, 6) - 0.5) * 0.25 + lean.y * 0.4;
+    return { f, i, b, hx, hy, fm: Math.min(0.65, Math.hypot(vx, vy)), fa: Math.atan2(vy, vx), tie: gx + f.x * S * 0.1, low, up, appear, bottomY, arrive };
+  });
+
+  chars.fill(0);
+  // the night sky behind: stars scattered more thickly toward the top, each twinkling at its own pace
+  // (about one per 1000 px² of screen); a few of the brightest sparkle with a small cross
+  for (let i = 0, n = W * H / 1000; i < n; i++) {
+    const base = 0.3 + 0.7 * hash(i, 22) ** 2;
+    const tw = 0.5 + 0.5 * Math.sin(time * (0.5 + hash(i, 23) * 1.5) + hash(i, 24) * 6.3);
+    const b = base * (1 - 0.6 * amp * tw), x = hash(i, 20) * W, y = hash(i, 21) ** 1.4 * H * 0.95;
+    const tint = STAR_TINTS[i % 3];
+    put(x, y, b > 0.7 ? '*' : b > 0.45 ? '+' : '.', rgb(tint, 0.4 + 0.6 * b));
+    if (i % 25 === 0 && b > 0.6) {
+      const arm = rgb(tint, b - 0.2);
+      put(x - cw, y, '-', arm); put(x + cw, y, '-', arm); put(x, y - ch, '.', arm); put(x, y + ch, "'", arm);
+    }
+  }
+  // once the tag has settled, fireworks in the sky behind the bouquet (none with reduced motion)
+  const showT = T - lastArrive - 4.1;
+  if (!reduce && showT > 0) fireworks(showT);
+  const sw = S * 0.0045;                                  // stem half-width
+  // stems from the tie up into the bouquet. While growing the whole stem shows; as the head opens over
+  // it, only the lower part stays, so no stem crosses the gaps between heads.
+  for (const h of heads)
+    stem(h.tie, gy, h.tie + (h.hx - h.tie) * 0.2, gy + (h.hy - gy) * 0.55, h.hx, h.hy, sw, 0.85, 0, Math.min(h.up, 1 - 0.55 * smooth(h.b * 1.5)));
+
+  // greenery at height y sprouts as the growing tips pass it, so it fills in from the bottom up
+  const front = grownBy(T - 0.42), baseY = H - ch * 2;
+  const sprig = y => smooth((front - (baseY - y)) / (S * 0.3));
+  FOLIAGE.forEach((fo, j) => {
+    const a = fo.a + Math.sin(time * 0.8 + j) * 0.03 * amp + lean.x * 0.05, ay = oy + Math.sin(fo.a) * S * 0.18;
+    (fo.fern ? fern : leaf)(ox + Math.cos(fo.a) * S * 0.24, ay, a, S * fo.len * sprig(ay), fo.bend, fo.shade);
+  });
+  BREATH.forEach((br, j) => {
+    const a = br.a + Math.sin(time * 0.9 + j * 2) * 0.04 * amp + lean.x * 0.05, ay = oy + Math.sin(br.a) * S * 0.15;
+    breath(ox + Math.cos(br.a) * S * 0.2, ay, a, S * br.len * sprig(ay), br.col, j * 101);
+  });
+
+  for (const h of heads) if (h.appear > 0) head(h, time, amp);
+  // baby's breath in the gaps, opening once the heads around it have arrived, spreading with them
+  TUCKS.forEach((tk, j) => {
+    const [a, b, c] = tk.near.map(i => heads[i]), grow = smooth((T - Math.max(a.arrive, b.arrive, c.arrive) - 0.3) / 1.2);
+    if (grow <= 0) return;
+    const spread = 0.85 + 0.15 * a.b, bob = Math.sin(time * 0.9 + j * 1.3) * S * 0.003 * amp;
+    tuck(ox + tk.x * S * spread + bob, oy + tk.y * S * spread, S * clamp(tk.room + 0.035, 0.035, 0.06), grow, j * 53 + 7);
+  });
+
+  // stems below the tie, splaying slightly; they grow up from the cut end
+  for (const h of heads) stem(h.tie, gy, h.tie + h.f.x * S * 0.02, gy + S * 0.06,
+    cx + h.f.x * S * 0.2, h.bottomY, sw, 1, 1 - h.low, 1);
+
+  const bowP = clamp((T - lastArrive - 1.2) / 1.5);
+  if (bowP > 0) bow(gx, gy, time, amp, bowP);
+  // the tag drops from the knot on a twine string, swings in, settles, then sways gently,
+  // lagging behind the lean
+  let tag = null;
+  const tagT = T - lastArrive - 2.6;
+  if (tagT > 0) {
+    const drop = ease(tagT / 0.8), px = gx + S * 0.03 * drop, py = gy + ch + (S * 0.085 - ch) * drop;
+    const settle = 0.45 * Math.exp(-2.5 * tagT) * Math.sin(tagT * 5);
+    tag = [px, py, -0.06 + settle + Math.sin(time * 1.2) * 0.05 * amp - lean.x * 0.12, smooth(tagT / 0.5)];
+    curve(gx, gy + ch, gx + S * 0.012 * drop, gy + ch + (S * 0.07 - ch) * drop, px, py - ch * 0.5, () => rgb([235, 215, 175], 0.9));
+  }
+
+  buf.fill(0);
+  const pw = cv.width;
+  for (let i = 0; i < chars.length; i++) {
+    const s = chars[i];
+    if (!s) continue;
+    const [off, al] = masks[s] || mask(s), base = (i / cols | 0) * chD * pw + (i % cols) * cwD, c = colors[i];
+    for (let j = 0; j < off.length; j++) buf[base + off[j]] = al[j] << 24 | c;
+  }
+  ctx.putImageData(img, 0, 0);
+  if (tag) drawTag(...tag);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
