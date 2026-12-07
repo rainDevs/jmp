@@ -116,22 +116,27 @@ const TUCKS = (() => {
 // The scene is a grid of characters. Each glyph is rasterised once into an alpha mask and stamped into
 // a pixel buffer, which is far faster than one fillText call per character at this density.
 // chars holds character codes (0 = empty).
-let W, H, dpr, cwD, chD, cw, ch, cols, rows, chars, colors, S, img, buf, masks, gctx;
+let W, H, dpr, cwD, chD, cw, ch, cols, rows, chars, colors, S, domeY, img, buf, masks, gctx;
+const FONT = 'Consolas, Menlo, "DejaVu Sans Mono", monospace';
 function resize() {
   dpr = devicePixelRatio || 1; W = innerWidth; H = innerHeight;
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  chD = Math.max(6, Math.round(cv.height / 175)); cwD = Math.max(3, Math.round(chD * 0.55));   // cell size in device pixels
+  S = Math.min(H * 0.95, W * 0.9);                         // bouquet size
+  // on tall screens, centre the bouquet (dome, stems and tag together) instead of hanging it high
+  domeY = Math.max(H * 0.41, H / 2 - S * 0.2);
+  // cell size in device pixels: small enough that the bouquet is ~200 cells across even on a phone,
+  // where its size is set by the narrow width; any bigger and the glyphs read as text, not shading
+  chD = Math.max(6, Math.round(Math.min(cv.height / 175, S * dpr / 110))); cwD = Math.max(3, Math.round(chD * 0.55));
   cw = cwD / dpr; ch = chD / dpr;
   cols = Math.floor(cv.width / cwD); rows = Math.floor(cv.height / chD);
   chars = new Uint8Array(cols * rows); colors = new Uint32Array(cols * rows);
   img = ctx.createImageData(cv.width, cv.height); buf = new Uint32Array(img.data.buffer);
   const gc = document.createElement('canvas'); gc.width = cwD; gc.height = chD;
   gctx = gc.getContext('2d', { willReadFrequently: true });
-  gctx.font = `bold ${chD * 0.95}px Consolas, "Courier New", monospace`;
+  gctx.font = `bold ${chD * 0.95}px ${FONT}`;
   gctx.textAlign = 'center'; gctx.textBaseline = 'middle'; gctx.fillStyle = '#fff';
   masks = [];
-  S = Math.min(H * 0.95, W * 0.9);
 }
 // alpha mask of one glyph (by character code) at cell size, as [pixel offsets into buf, alphas]
 function mask(code) {
@@ -391,9 +396,12 @@ function drawTag(px, py, angle, alpha) {
   const art = ['  ' + '_'.repeat(inner - 2) + '  ', ' /' + centre('o', inner - 2) + '\\ ', '|' + ' '.repeat(inner) + '|',
     ...TAG_LINES.map(l => '|' + centre(l, inner) + '|'), '|' + '_'.repeat(inner) + '|'];
   ctx.save();
-  ctx.font = `bold ${fs}px Consolas, "Courier New", monospace`;
-  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  const tcw = ctx.measureText('M').width, hole = art[1].indexOf('o');
+  ctx.font = `bold ${fs}px ${FONT}`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  // every character goes in its own column, so the frame lines up even where the fallback font
+  // (on phones) is not truly fixed-width
+  const tcw = fs * 0.6, hole = art[1].indexOf('o');
+  const row = (s, x, y) => { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') ctx.fillText(s[i], x + (i + 0.5) * tcw, y); };
   const x0 = -(hole + 0.5) * tcw, x1 = x0 + (inner + 2) * tcw, top = -lh * 0.65, bot = (art.length - 2) * lh + lh * 0.45;
   ctx.translate(px, py); ctx.rotate(angle); ctx.globalAlpha = alpha;
   // card behind the text, with clipped top corners, so the message reads cleanly over the stems
@@ -402,11 +410,11 @@ function drawTag(px, py, angle, alpha) {
   ctx.lineTo(x1 - tcw * 0.5, bot); ctx.lineTo(x0 + tcw * 0.5, bot); ctx.lineTo(x0 + tcw * 0.5, top + lh * 1.1);
   ctx.closePath();
   ctx.fillStyle = 'rgba(34, 22, 40, 0.94)'; ctx.fill();
-  art.forEach((row, r) => {
+  art.forEach((s, r) => {
     const y = (r - 1) * lh, isText = r > 2 && r < art.length - 1;
     ctx.fillStyle = 'rgb(240, 214, 170)';
-    ctx.fillText(isText ? row[0] + ' '.repeat(inner) + row[inner + 1] : row, x0, y);
-    if (isText) { ctx.fillStyle = 'rgb(255, 196, 214)'; ctx.fillText(' ' + row.slice(1, -1), x0, y); }
+    row(isText ? s[0] + ' '.repeat(inner) + s[inner + 1] : s, x0, y);
+    if (isText) { ctx.fillStyle = 'rgb(255, 196, 214)'; row(' ' + s.slice(1, -1), x0, y); }
   });
   ctx.restore();
 }
@@ -421,7 +429,7 @@ const FW_EVERY = 1.7, FW_CLIMB = 1, FW_LIFE = 2.6, FW_SPARKS = 72;
 // Where burst k goes, and its heart's radius: the first of a few random spots in the sky with room for
 // it beside the bouquet (taken as a circle) and inside the screen, else the roomiest, shrinking the heart.
 function burstSpot(k) {
-  const want = S * (0.1 + 0.045 * hash(k, 34)), bx = W / 2, by = H * 0.41, br = S * 0.47;
+  const want = S * (0.1 + 0.045 * hash(k, 34)), bx = W / 2, by = domeY, br = S * 0.47;
   let best = [W / 2, 0, -1e9];
   for (let c = 0; c < 24; c++) {
     const x = hash(k, 40 + c) * W, y = hash(k, 70 + c) * (by + S * 0.2);
@@ -475,7 +483,7 @@ function frame(now) {
   if (t0 === null) { t0 = now; last = now; }
   const time = (now - t0) / 1000, dt = Math.min(0.05, (now - last) / 1000); last = now;
   const amp = reduce ? 0.3 : 1;                            // sway amount
-  const cx = W / 2, domeY = H * 0.41;
+  const cx = W / 2;
 
   // smoothed lean toward the pointer
   let tx = 0, ty = 0;
@@ -495,7 +503,9 @@ function frame(now) {
 
   const heads = FLOWERS.map((f, i) => {
     const sprout = 0.3 + hash(i, 4) * 0.25, grown = grownBy(T - sprout);
-    const bottomY = H - ch * (0.5 + hash(i, 4) * 3);          // cut at uneven lengths
+    // cut at uneven lengths: near the bottom of the screen, but never longer than a real bouquet's
+    // stems (on tall phone screens they would otherwise run on and on)
+    const bottomY = Math.min(H - ch * (0.5 + hash(i, 4) * 3), gy + S * (0.4 + 0.06 * hash(i, 4)));
     const lowLen = Math.hypot(f.x * S * 0.1, bottomY - gy);                        // cut end -> tie
     const upLen = Math.hypot(f.x * S * 0.85, gy - domeY - f.y * S * 0.85) * 1.05;  // tie -> head
     const arrive = sprout + timeToGrow(lowLen + upLen);
@@ -536,7 +546,7 @@ function frame(now) {
     stem(h.tie, gy, h.tie + (h.hx - h.tie) * 0.2, gy + (h.hy - gy) * 0.55, h.hx, h.hy, sw, 0.85, 0, Math.min(h.up, 1 - 0.55 * smooth(h.b * 1.5)));
 
   // greenery at height y sprouts as the growing tips pass it, so it fills in from the bottom up
-  const front = grownBy(T - 0.42), baseY = H - ch * 2;
+  const front = grownBy(T - 0.42), baseY = Math.min(H - ch * 2, gy + S * 0.43);   // where the stems start
   const sprig = y => smooth((front - (baseY - y)) / (S * 0.3));
   FOLIAGE.forEach((fo, j) => {
     const a = fo.a + Math.sin(time * 0.8 + j) * 0.03 * amp + lean.x * 0.05, ay = oy + Math.sin(fo.a) * S * 0.18;
